@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import threading
+import time
 from contextlib import AsyncExitStack
 from typing import Any, Awaitable, Callable
 
@@ -146,6 +147,10 @@ _THREAD: threading.Thread | None = None
 _STACK: AsyncExitStack | None = None
 _SESSION: Any = None
 _CACHED_STUDIO_ID: str | None = None
+# No Roblox call for this long: the session and StudioMCP.exe close; the next call reconnects.
+IDLE_CLOSE_S = 600.0
+_LAST_USE = 0.0
+_WATCH: threading.Event | None = None  # stops the open session's idle watcher
 
 
 def session_status() -> dict[str, Any]:
@@ -154,17 +159,21 @@ def session_status() -> dict[str, Any]:
 
 
 def close_session() -> None:
-    global _LOOP, _THREAD, _STACK, _SESSION, _CACHED_STUDIO_ID
+    global _LOOP, _THREAD, _STACK, _SESSION, _CACHED_STUDIO_ID, _WATCH
     with _LOCK:
         loop = _LOOP
         stack = _STACK
         thread = _THREAD
+        watch = _WATCH
         _STACK = None
         _SESSION = None
         _CACHED_STUDIO_ID = None
+        _WATCH = None
         _STATE["phase"] = "idle"
         _STATE["error"] = ""
         _STATE["detail"] = "stopped"
+    if watch is not None:
+        watch.set()
 
     if loop and stack is not None:
 
@@ -243,7 +252,7 @@ def ensure_session() -> dict[str, Any]:
 
 
 def _start_locked(command: str, args: list[str]) -> None:
-    global _LOOP, _THREAD, _STACK, _SESSION
+    global _LOOP, _THREAD, _STACK, _SESSION, _WATCH, _LAST_USE
     close_session()
 
     ready = threading.Event()
@@ -290,20 +299,41 @@ def _start_locked(command: str, args: list[str]) -> None:
         thread.join(timeout=2.0)
         raise
 
+    stop = threading.Event()
     with _LOCK:
         _LOOP = loop
         _THREAD = thread
         _STACK = stack
         _SESSION = session
+        _WATCH = stop
+        _LAST_USE = time.monotonic()
+    threading.Thread(target=_watch_idle, args=(stop,), daemon=True, name="roblox-mcp-idle").start()
+
+
+def _watch_idle(stop: threading.Event) -> None:
+    """While a session is open: close it once no Roblox call came for IDLE_CLOSE_S, so no
+    thread and no StudioMCP.exe stay up for a plugin nobody is using (a live thread keeps
+    Ducky's plugin host, and every plugin loaded in it, in memory)."""
+    while not stop.wait(min(60.0, IDLE_CLOSE_S / 4)):
+        with _LOCK:
+            open_now = _SESSION is not None
+            idle = time.monotonic() - _LAST_USE
+        if not open_now:
+            return
+        if idle >= IDLE_CLOSE_S:
+            close_session()
+            return
 
 
 def _on_session(run: Callable[[Any], Awaitable[Any]], *, timeout: float) -> Any:
+    global _LAST_USE
     status = ensure_session()
     if status.get("phase") != "ready":
         raise RobloxMcpError(status.get("error") or status.get("detail") or "Studio MCP not ready")
     with _LOCK:
         loop = _LOOP
         session = _SESSION
+        _LAST_USE = time.monotonic()
     if loop is None or session is None:
         raise RobloxMcpError("Studio MCP session is down")
 
@@ -315,6 +345,9 @@ def _on_session(run: Callable[[Any], Awaitable[Any]], *, timeout: float) -> Any:
         return fut.result(timeout=timeout)
     except Exception as exc:
         raise RobloxMcpError(describe_error(exc)) from exc
+    finally:
+        with _LOCK:
+            _LAST_USE = time.monotonic()
 
 
 def list_tools() -> list[dict[str, Any]]:

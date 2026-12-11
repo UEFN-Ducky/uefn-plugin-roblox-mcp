@@ -18,6 +18,10 @@ metadata:
 
 Store plugin ≠ live Studio. `roblox_status` → `ready` is the only green light.
 
+The Studio session (and StudioMCP.exe) opens on the first `roblox_*` call (`roblox_status`
+opens it) and closes itself after 10 minutes without one; the next call opens it again. Until
+then the header's Roblox row says **Idle**: that's normal, not a fault.
+
 ## Diagnose
 
 1. `roblox_status`.

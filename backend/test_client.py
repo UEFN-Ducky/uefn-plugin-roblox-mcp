@@ -92,3 +92,35 @@ def test_describe_error_unwraps_task_groups() -> None:
     assert client.describe_error(group) == (
         "ConnectionRefusedError: All connection attempts failed"
     )
+
+
+def test_an_unused_session_closes_itself(monkeypatch) -> None:
+    import threading
+    import time
+
+    closed = threading.Event()
+    monkeypatch.setattr(client, "IDLE_CLOSE_S", 0.2)
+    monkeypatch.setattr(client, "close_session", closed.set)
+    monkeypatch.setattr(client, "_SESSION", object())
+    monkeypatch.setattr(client, "_LAST_USE", time.monotonic() - 1)
+    threading.Thread(target=client._watch_idle, args=(threading.Event(),), daemon=True).start()
+    assert closed.wait(2), "no Roblox call for IDLE_CLOSE_S: the session and StudioMCP.exe close"
+
+
+def test_a_session_in_use_stays_open_until_closed(monkeypatch) -> None:
+    import threading
+    import time
+
+    closed = threading.Event()
+    monkeypatch.setattr(client, "IDLE_CLOSE_S", 5.0)
+    monkeypatch.setattr(client, "close_session", closed.set)
+    monkeypatch.setattr(client, "_SESSION", object())
+    monkeypatch.setattr(client, "_LAST_USE", time.monotonic())
+    stop = threading.Event()
+    watcher = threading.Thread(target=client._watch_idle, args=(stop,), daemon=True)
+    watcher.start()
+    time.sleep(0.3)
+    assert not closed.is_set()
+    stop.set()  # close_session() sets it: the watcher ends with the session
+    watcher.join(2)
+    assert not watcher.is_alive() and not closed.is_set()

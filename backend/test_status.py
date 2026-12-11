@@ -124,33 +124,47 @@ def test_connection_row_ready() -> None:
     assert "Studio MCP" in row["detail"]
 
 
-def test_connection_row_connecting_while_idle() -> None:
+def test_connection_row_idle_until_the_first_call() -> None:
     with (
         patch("backend.runtime.mcp_launch", return_value={"ok": True}),
         patch("backend.client.session_status", return_value={"phase": "idle"}),
     ):
         row = plugin._connection_row()
     assert row["online"] is False
+    assert not row.get("warn"), "idle is not a fault"
+    assert "first Roblox call" in row["detail"]
+
+
+def test_connection_row_connecting_while_starting() -> None:
+    with (
+        patch("backend.runtime.mcp_launch", return_value={"ok": True}),
+        patch("backend.client.session_status", return_value={"phase": "starting"}),
+    ):
+        row = plugin._connection_row()
     assert row["warn"] is True
     assert "Connecting" in row["detail"]
 
 
-def test_register_starts_runtime_when_enabled() -> None:
-    with patch.object(plugin, "_start_runtime_async") as start:
+def test_register_starts_nothing_even_when_enabled() -> None:
+    import threading
+
+    with patch("backend.client.ensure_session") as ensure:
         _register(FakeApi(enabled=True))
-    assert start.called
+    assert not ensure.called, "Studio connects on the first Roblox call, not when Ducky starts"
+    assert not [t.name for t in threading.enumerate() if t.name.startswith("roblox-mcp")]
 
 
-def test_register_skips_runtime_when_disabled() -> None:
-    with patch.object(plugin, "_start_runtime_async") as start:
-        _register(FakeApi(enabled=False))
-    assert not start.called
-
-
-def test_retry_wait_backs_off_when_studio_missing() -> None:
-    assert plugin._retry_wait("idle", False) == 30.0
-    assert plugin._retry_wait("mcp_disabled", True) == 60.0
-    assert plugin._retry_wait("ready", True) == 12.0
+def test_roblox_status_connects_when_studio_is_installed() -> None:
+    api = _register()
+    for launch_ok, connects in ((True, True), (False, False)):
+        with (
+            patch("backend.runtime.mcp_launch", return_value={"ok": launch_ok}),
+            patch("backend.client.session_status", return_value={"phase": "idle"}),
+            patch("backend.client.ensure_session") as ensure,
+            patch.object(plugin, "_build_status", return_value={"ok": False}),
+        ):
+            api.tools["roblox_status"]()
+        assert ensure.called is connects
 
 
 def test_connection_row_missing_studio() -> None:
@@ -165,10 +179,13 @@ def test_connection_row_missing_studio() -> None:
 
 def test_roblox_status_tool_json() -> None:
     api = _register()
-    with patch.object(
-        plugin,
-        "_build_status",
-        return_value={"ok": False, "state": "missing_studio", "plugin_id": "roblox-mcp"},
+    with (
+        patch.object(plugin, "_connect_if_studio"),
+        patch.object(
+            plugin,
+            "_build_status",
+            return_value={"ok": False, "state": "missing_studio", "plugin_id": "roblox-mcp"},
+        ),
     ):
         payload = json.loads(api.tools["roblox_status"]())
     assert payload["state"] == "missing_studio"
